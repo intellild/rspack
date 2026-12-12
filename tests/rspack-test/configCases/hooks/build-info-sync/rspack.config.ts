@@ -52,6 +52,17 @@ function createSyncCheckPlugin(checkInSucceedModule: boolean) {
       });
 
       compiler.hooks.finishMake.tap('BuildInfoSyncPlugin', (compilation) => {
+        if (builtEntry) {
+          // Read through the saved Proxy reference BEFORE touching `compilation.modules`
+          // or `module.buildInfo`, even when `succeedModule` was not tapped.
+          expect(savedBuildInfo?.hashbang).toBe('#!/usr/bin/env node');
+          expect(savedBuildInfo?.react_directives).toEqual(['"use client"']);
+          expect('hashbang' in savedBuildInfo!).toBe(true);
+          expect(Object.keys(savedBuildInfo!)).toContain('hashbang');
+          expect(savedBuildInfo?.fromBuildModule).toBe('hook');
+          expect(savedBuildInfo?.unchangedObj).toBe(savedUnchangedObj);
+          expect(savedBuildInfo?.helper?.()).toBe('kept');
+        }
         const entryModule = [...compilation.modules].find(
           (m) => m instanceof NormalModule && m.resource?.endsWith('entry.js'),
         )!;

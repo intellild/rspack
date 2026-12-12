@@ -2,7 +2,10 @@ use std::{
   any::Any,
   borrow::Cow,
   fmt::{Debug, Display, Formatter},
-  sync::{Arc, UniqueArc, Weak},
+  sync::{
+    Arc, UniqueArc, Weak,
+    atomic::{AtomicU32, Ordering},
+  },
 };
 
 use async_trait::async_trait;
@@ -433,6 +436,12 @@ struct BuildInfoExtraEntry {
   version: u32,
 }
 
+#[derive(Debug)]
+pub struct BuildInfoExtrasPatch {
+  pub version: u32,
+  pub entries: Vec<(Atom, Option<u32>)>,
+}
+
 /// Stores external fields on [`BuildInfo`] with interned [`Atom`] keys and
 /// monotonic global/per-key versions so cached JS wrappers can lazily and
 /// incrementally resync.
@@ -445,12 +454,23 @@ pub struct BuildInfoExtras {
   version: u32,
 }
 
+static NEXT_BUILD_INFO_EXTRAS_VERSION: AtomicU32 = AtomicU32::new(1);
+
 impl BuildInfoExtras {
+  fn next_version() -> u32 {
+    loop {
+      let version = NEXT_BUILD_INFO_EXTRAS_VERSION.fetch_add(1, Ordering::AcqRel);
+      // Reserve 0 for initial empty or freshly deserialized entries.
+      if version != 0 {
+        return version;
+      }
+    }
+  }
+
   fn bump_version(version: &mut u32) -> u32 {
-    let next = version.wrapping_add(1);
-    // Reserve 0 for initial or freshly deserialized entries.
-    *version = if next == 0 { 1 } else { next };
-    *version
+    let next = Self::next_version();
+    *version = next;
+    next
   }
 
   pub fn version(&self) -> u32 {
@@ -559,6 +579,47 @@ impl BuildInfoExtras {
       Self::bump_version(&mut self.version);
     }
     changed
+  }
+
+  /// Incrementally applies a batch of key updates/removals, preserving
+  /// per-key versions for unchanged entries and leaving untouched keys intact.
+  /// Returns the new global version and per-key version updates when at least
+  /// one entry changed.
+  pub fn apply_changes(
+    &mut self,
+    changes: impl IntoIterator<Item = (Atom, Option<serde_json::Value>)>,
+  ) -> Option<BuildInfoExtrasPatch> {
+    let mut next_version = None;
+    let mut entries = Vec::new();
+    for (key, value) in changes {
+      match value {
+        Some(value) => match self.map.get_mut(&key) {
+          Some(entry) if entry.value == value => {}
+          Some(entry) => {
+            let version =
+              *next_version.get_or_insert_with(|| Self::bump_version(&mut self.version));
+            entry.value = value;
+            entry.version = version;
+            entries.push((key, Some(version)));
+          }
+          None => {
+            let version =
+              *next_version.get_or_insert_with(|| Self::bump_version(&mut self.version));
+            self
+              .map
+              .insert(key.clone(), BuildInfoExtraEntry { value, version });
+            entries.push((key, Some(version)));
+          }
+        },
+        None => {
+          if self.map.remove(&key).is_some() {
+            let _ = *next_version.get_or_insert_with(|| Self::bump_version(&mut self.version));
+            entries.push((key, None));
+          }
+        }
+      }
+    }
+    next_version.map(|version| BuildInfoExtrasPatch { version, entries })
   }
 }
 

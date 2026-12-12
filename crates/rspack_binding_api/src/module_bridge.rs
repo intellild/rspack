@@ -115,7 +115,6 @@ unsafe extern "C" fn finalize(_env: sys::napi_env, data: *mut c_void, _hint: *mu
 }
 
 pub(crate) fn to_jsobject(env: &Env, mut value: ModuleObject) -> Result<Object<'_>> {
-  let has_ptr = value.has_ptr();
   let cached = MODULE_INSTANCE_REFS.with_borrow(|instances| -> Result<Option<_>> {
     let Some(instance) = instances
       .get(&value.compiler_id)
@@ -124,18 +123,12 @@ pub(crate) fn to_jsobject(env: &Env, mut value: ModuleObject) -> Result<Object<'
       return Ok(None);
     };
     let object = unsafe { ToNapiValue::to_napi_value(env.raw(), &instance.reference)? };
-    if has_ptr {
+    if value.has_ptr() {
       instance.handle.set_direct_access(&mut value);
     }
-    Ok(Some((
-      Object::from_raw(env.raw(), object),
-      has_ptr.then(|| Rc::clone(&instance.handle)),
-    )))
+    Ok(Some(Object::from_raw(env.raw(), object)))
   })?;
-  if let Some((object, handle)) = cached {
-    if let Some(handle) = handle {
-      handle.sync_build_info_if_needed(env)?;
-    }
+  if let Some(object) = cached {
     return Ok(object);
   }
   let kind = ModuleKind::from(value.type_id);
