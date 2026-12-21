@@ -1,22 +1,48 @@
-use std::{
-  future::{Future, poll_fn},
-  pin::pin,
-  sync::Arc,
-  task::Poll,
-};
+use std::sync::Arc;
 
-use napi::bindgen_prelude::FromNapiValue;
+use napi::{
+  Env, JsValue,
+  bindgen_prelude::{FromNapiValue, Unknown},
+};
 use napi_derive::napi;
 use rspack_core::{LoaderContext, RunnerContext};
-use rspack_error::{Result, error};
-use rspack_napi::threadsafe_function::DynThreadsafeFunction;
-use tokio::sync::{oneshot, watch};
+use rspack_error::{Error, Result, error};
+use rspack_napi::NapiErrorToRspackErrorExt;
+use tokio::sync::oneshot;
 
 use crate::plugins::js_loader::{JsLoaderRunRequest, JsLoaderRunResult, WorkerLoaderContextData};
 
 #[napi(object_from_js = false)]
 pub enum JsTask {
   Loader { request: JsLoaderRunRequest },
+}
+
+pub(super) enum PendingTaskReply {
+  Loader(oneshot::Sender<Result<JsLoaderRunResult>>),
+}
+
+impl PendingTaskReply {
+  pub(super) fn complete_from_napi(self, env: &Env, value: Unknown<'_>) {
+    match self {
+      Self::Loader(sender) => {
+        let outcome = unsafe { JsLoaderRunResult::from_napi_value(env.raw(), value.raw()) }
+          .map_err(|error| error.to_rspack_error(env));
+        let _ = sender.send(outcome);
+      }
+    }
+  }
+
+  pub(super) fn fail_error(self, err: Error) {
+    match self {
+      Self::Loader(sender) => {
+        let _ = sender.send(Err(err));
+      }
+    }
+  }
+
+  pub(super) fn fail(self, message: &str) {
+    self.fail_error(error!("{message}"));
+  }
 }
 
 impl JsTask {
@@ -43,56 +69,14 @@ impl JsTask {
     Ok((Self::Loader { request }, reply))
   }
 
-  async fn call_worker<Res>(
-    self,
-    worker: &DynThreadsafeFunction,
-    cancel_rx: &mut watch::Receiver<bool>,
-    result: oneshot::Sender<Result<Res>>,
-  ) -> bool
-  where
-    Res: 'static + Send + FromNapiValue,
-  {
-    let outcome = if *cancel_rx.borrow() {
-      None
-    } else {
-      let mut cancel = pin!(cancel_rx.changed());
-      let mut call = pin!(worker.call_with_promise::<Self, Res>(self));
-      poll_fn(|cx| {
-        if cancel.as_mut().poll(cx).is_ready() {
-          return Poll::Ready(None);
-        }
-        call.as_mut().poll(cx).map(Some)
-      })
-      .await
-    };
-    match outcome {
-      Some(outcome) => {
-        let _ = result.send(outcome);
-        false
-      }
-      None => {
-        let _ = result.send(Err(error!("JS task worker exited before completing task")));
-        true
-      }
-    }
-  }
-
-  /// Runs the task on `worker`, returning `true` if `cancel_rx` observed
-  /// worker teardown while awaiting the runner so the loop can stop.
-  pub(super) async fn run(
-    self,
-    worker: &DynThreadsafeFunction,
-    cancel_rx: &mut watch::Receiver<bool>,
-  ) -> bool {
-    match self {
-      Self::Loader { mut request } => {
-        let result = request
+  pub(super) fn into_pending(mut self) -> (Self, PendingTaskReply) {
+    match &mut self {
+      Self::Loader { request } => {
+        let sender = request
           .context
           .take_worker_result()
           .expect("loader task is missing result channel");
-        Self::Loader { request }
-          .call_worker(worker, cancel_rx, result)
-          .await
+        (self, PendingTaskReply::Loader(sender))
       }
     }
   }

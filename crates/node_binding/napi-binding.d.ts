@@ -614,6 +614,14 @@ export declare function cleanupGlobalTrace(): void
 
 export declare function closeJsTaskPool(ownerThreadId: number): void
 
+/**
+ * Hot-path single N-API crossing for worker drain loops:
+ * 1) Completes `prev_id` (if provided) directly on its oneshot reply channel.
+ * 2) When `pop_next` is not `false`, pops the next task synchronously from the
+ *    lock-free MPMC queue, or arms the cold-path Tokio waiter when empty.
+ */
+export declare function completeAndTryPopJsTask(prevId?: number | undefined | null, prevResult?: unknown, prevError?: unknown, popNext?: boolean | undefined | null): JsPendingTask | null
+
 export declare function concatenatedModuleGetModules(module: Module): Module[]
 
 export declare function concatenatedModuleGetRootModule(module: Module): Module
@@ -1075,6 +1083,11 @@ export interface JsPathDataChunkLike {
   id?: string | number
   name?: string
   hash?: string
+}
+
+export interface JsPendingTask {
+  id: number
+  task: JsTask
 }
 
 export interface JsRealContentHashPluginUpdateHashData {
@@ -3617,6 +3630,12 @@ export interface RegisterJsTaps {
   registerRsdoctorPluginAssetsTaps: (stages: Array<number>) => Array<{ function: ((arg: JsRsdoctorAssetPatch) => Promise<boolean | undefined>); stage: number; }>
 }
 
+/**
+ * Forwards a wake signal to another idle worker when the current worker cannot
+ * immediately accept a new task (for example, all re-entrant slots are busy).
+ */
+export declare function relayJsTaskWake(): void
+
 export interface ResolveResult {
   path?: string
   error?: string
@@ -3657,7 +3676,7 @@ export interface SourcePosition {
   column?: number
 }
 
-export declare function subscribeJsTasks(ownerThreadId: number, runner: (task: JsTask) => Promise<unknown>, helpers: JsHelpers): void
+export declare function subscribeJsTasks(ownerThreadId: number, onWake: () => void, helpers: JsHelpers): void
 
 export declare function sync(path: string, request: string): ResolveResult
 

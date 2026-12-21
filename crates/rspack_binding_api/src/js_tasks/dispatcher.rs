@@ -1,13 +1,25 @@
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{
+  Arc, LazyLock, Mutex,
+  atomic::{AtomicUsize, Ordering, fence},
+};
 
-use async_channel::{Receiver, Sender};
+use crossbeam_queue::SegQueue;
 use napi::Env;
 use rustc_hash::FxHashMap;
+use tokio::sync::Notify;
 
 use super::JsTask;
 
 /// Node `worker_threads` thread id used to route JS tasks to their owner.
 pub(crate) type WorkerThreadId = u32;
+
+// Bit layout for `JsTaskDispatcher::state`:
+// - MSB: dispatcher closed
+// - second MSB: at least one worker has registered
+// - remaining bits: active worker count
+const CLOSED_BIT: usize = 1 << (usize::BITS - 1);
+const HAD_WORKER_BIT: usize = 1 << (usize::BITS - 2);
+const ACTIVE_WORKERS_MASK: usize = !(CLOSED_BIT | HAD_WORKER_BIT);
 
 static DISPATCHERS_BY_OWNER: LazyLock<Mutex<FxHashMap<WorkerThreadId, Arc<JsTaskDispatcher>>>> =
   LazyLock::new(Default::default);
@@ -67,108 +79,135 @@ pub(crate) fn ensure_owner_dispatcher(env: &Env, owner: WorkerThreadId) -> napi:
   Ok(())
 }
 
-/// A receiver cannot close the shared channel or access its sender.
-pub struct JsTaskReceiver {
-  receiver: Receiver<JsTask>,
-  state: Arc<Mutex<DispatcherState>>,
+pub struct JsTaskDispatcher {
+  queue: SegQueue<JsTask>,
+  notify: Notify,
+  state: AtomicUsize,
 }
 
-impl JsTaskReceiver {
-  pub async fn recv(&self) -> Option<JsTask> {
-    let task = self.receiver.recv().await.ok()?;
-    let closed = self
-      .state
-      .lock()
-      .expect("JS task queue lock poisoned")
-      .closed;
-    if closed {
+impl JsTaskDispatcher {
+  fn new() -> Self {
+    Self {
+      queue: SegQueue::new(),
+      notify: Notify::new(),
+      state: AtomicUsize::new(0),
+    }
+  }
+
+  pub fn is_closed(&self) -> bool {
+    (self.state.load(Ordering::Acquire) & CLOSED_BIT) != 0
+  }
+
+  pub fn has_pending_tasks(&self) -> bool {
+    !self.queue.is_empty()
+  }
+
+  pub fn notify(&self) -> &Notify {
+    &self.notify
+  }
+
+  pub fn notify_one_worker(&self) {
+    if !self.queue.is_empty() && !self.is_closed() {
+      self.notify.notify_one();
+    }
+  }
+
+  pub fn register_worker(&self) -> bool {
+    let mut current = self.state.load(Ordering::Acquire);
+    loop {
+      if (current & CLOSED_BIT) != 0 {
+        return false;
+      }
+      let active = current & ACTIVE_WORKERS_MASK;
+      debug_assert!(active < ACTIVE_WORKERS_MASK);
+      let next = (current & !ACTIVE_WORKERS_MASK) | HAD_WORKER_BIT | (active + 1);
+      match self
+        .state
+        .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+      {
+        Ok(_) => return true,
+        Err(observed) => current = observed,
+      }
+    }
+  }
+
+  pub fn unregister_worker(&self) {
+    let mut current = self.state.load(Ordering::Acquire);
+    loop {
+      let active = current & ACTIVE_WORKERS_MASK;
+      if active == 0 {
+        return;
+      }
+      let next = (current & !ACTIVE_WORKERS_MASK) | (active - 1);
+      match self
+        .state
+        .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Acquire)
+      {
+        Ok(_) => {
+          if active == 1 {
+            // Pair with the SeqCst fence after queue.push() in dispatch_worker()
+            // so a task pushed concurrently with the last worker exiting is never stranded.
+            fence(Ordering::SeqCst);
+            self.fail_queued_tasks("No JS task workers are available");
+            self.notify.notify_waiters();
+          }
+          return;
+        }
+        Err(observed) => current = observed,
+      }
+    }
+  }
+
+  pub fn dispatch_worker(&self, task: JsTask) {
+    let state = self.state.load(Ordering::Acquire);
+    if (state & CLOSED_BIT) != 0 {
+      task.fail("JS task queue is closed");
+      return;
+    }
+    if (state & HAD_WORKER_BIT) != 0 && (state & ACTIVE_WORKERS_MASK) == 0 {
+      task.fail("No JS task workers are available");
+      return;
+    }
+    self.queue.push(task);
+
+    // Order the push before observing closed / active_workers so concurrent
+    // close() or final unregister_worker() cannot leave a task stranded.
+    fence(Ordering::SeqCst);
+    let post_state = self.state.load(Ordering::Acquire);
+    if (post_state & CLOSED_BIT) != 0 {
+      self.fail_queued_tasks("JS task queue is closed");
+      return;
+    }
+    if (post_state & HAD_WORKER_BIT) != 0 && (post_state & ACTIVE_WORKERS_MASK) == 0 {
+      self.fail_queued_tasks("No JS task workers are available");
+      return;
+    }
+
+    // Fast path is lock-free when no worker is parked on the cold path.
+    self.notify.notify_one();
+  }
+
+  pub fn try_pop(&self) -> Option<JsTask> {
+    if self.is_closed() {
+      return None;
+    }
+    let task = self.queue.pop()?;
+    if self.is_closed() {
       task.fail("JS task queue is closed");
       return None;
     }
     Some(task)
   }
-}
-
-#[derive(Default)]
-struct DispatcherState {
-  closed: bool,
-  active_workers: usize,
-  had_worker: bool,
-}
-
-pub struct JsTaskDispatcher {
-  sender: Sender<JsTask>,
-  receiver: Receiver<JsTask>,
-  state: Arc<Mutex<DispatcherState>>,
-}
-
-impl JsTaskDispatcher {
-  fn new() -> Self {
-    let (sender, receiver) = async_channel::unbounded();
-    Self {
-      sender,
-      receiver,
-      state: Arc::new(Mutex::new(DispatcherState::default())),
-    }
-  }
-
-  pub fn is_closed(&self) -> bool {
-    self
-      .state
-      .lock()
-      .expect("JS task queue lock poisoned")
-      .closed
-  }
-
-  pub fn register_worker(&self) -> bool {
-    let mut state = self.state.lock().expect("JS task queue lock poisoned");
-    if state.closed {
-      return false;
-    }
-    state.active_workers += 1;
-    state.had_worker = true;
-    true
-  }
-
-  pub fn unregister_worker(&self) {
-    let mut state = self.state.lock().expect("JS task queue lock poisoned");
-    state.active_workers = state.active_workers.saturating_sub(1);
-    if state.active_workers == 0 {
-      self.fail_queued_tasks("No JS task workers are available");
-    }
-  }
-
-  pub fn subscribe_worker(&self) -> JsTaskReceiver {
-    JsTaskReceiver {
-      receiver: self.receiver.clone(),
-      state: Arc::clone(&self.state),
-    }
-  }
-
-  pub fn dispatch_worker(&self, task: JsTask) {
-    let state = self.state.lock().expect("JS task queue lock poisoned");
-    if state.closed {
-      task.fail("JS task queue is closed");
-      return;
-    }
-    if state.had_worker && state.active_workers == 0 {
-      task.fail("No JS task workers are available");
-      return;
-    }
-    if let Err(error) = self.sender.try_send(task) {
-      error.into_inner().fail("JS task queue is closed");
-    }
-  }
 
   pub fn close(&self) {
-    let mut state = self.state.lock().expect("JS task queue lock poisoned");
-    state.closed = true;
+    self.state.fetch_or(CLOSED_BIT, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
     self.fail_queued_tasks("JS task queue is closed");
-    self.sender.close();
+    self.notify.notify_waiters();
   }
 
   fn fail_queued_tasks(&self, reason: &str) {
-    while let Ok(task) = self.receiver.try_recv() {
+    while let Some(task) = self.queue.pop() {
       task.fail(reason);
     }
   }
