@@ -345,6 +345,14 @@ impl JsLoaderContext {
       (None, None)
     };
     let compiler_context = handle.compiler_context().clone();
+    let import_guard = if self.worker.is_some() {
+      Some(
+        crate::js_tasks::acquire_reentrant_slot()
+          .map_err(|err| napi::Error::new(err.status.into(), err.reason))?,
+      )
+    } else {
+      None
+    };
     callbackify(
       callback,
       within_compiler_context(compiler_context, async move {
@@ -367,6 +375,7 @@ impl JsLoaderContext {
       }),
       Some(move |_: &Env, _: &mut _| {
         drop(tsfn_manager);
+        drop(import_guard);
       }),
     )
   }

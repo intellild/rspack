@@ -617,10 +617,11 @@ export declare function closeJsTaskPool(ownerThreadId: number): void
 /**
  * Hot-path single N-API crossing for worker drain loops:
  * 1) Completes `prev_id` (if provided) directly on its oneshot reply channel.
- * 2) When `pop_next` is not `false`, pops the next task synchronously from the
- *    lock-free MPMC queue, or arms the cold-path Tokio waiter when empty.
+ * 2) When `pop_next` is not `false` and `active_slots <= allowed_slots`, pops
+ *    the next task synchronously from the lock-free MPMC queue, or arms the
+ *    cold-path Tokio waiter when empty.
  */
-export declare function completeAndTryPopJsTask(prevId?: number | undefined | null, prevResult?: unknown, prevError?: unknown, popNext?: boolean | undefined | null): JsPendingTask | null
+export declare function completeAndTryPopJsTask(prevId?: number | undefined | null, prevResult?: unknown, prevError?: unknown, activeSlots?: number | undefined | null, popNext?: boolean | undefined | null): JsPendingTask | null
 
 export declare function concatenatedModuleGetModules(module: Module): Module[]
 
@@ -1088,6 +1089,7 @@ export interface JsPathDataChunkLike {
 export interface JsPendingTask {
   id: number
   task: JsTask
+  allowedSlots: number
 }
 
 export interface JsRealContentHashPluginUpdateHashData {
@@ -3676,7 +3678,7 @@ export interface SourcePosition {
   column?: number
 }
 
-export declare function subscribeJsTasks(ownerThreadId: number, onWake: () => void, helpers: JsHelpers): void
+export declare function subscribeJsTasks(ownerThreadId: number, onWake: (allowedSlots: number) => void, helpers: JsHelpers): void
 
 export declare function sync(path: string, request: string): ResolveResult
 

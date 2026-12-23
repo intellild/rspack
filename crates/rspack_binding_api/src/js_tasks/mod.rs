@@ -7,7 +7,7 @@ use std::{
   pin::{Pin, pin},
   sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   task::Poll,
 };
@@ -31,12 +31,26 @@ use crate::{
   js_helpers::{JsHelpers, register_worker_js_helpers},
 };
 
-type WakeDoorbell = ThreadsafeFunction<(), (), (), Status, false, true>;
+type WakeDoorbell = Arc<ThreadsafeFunction<u32, (), u32, Status, false, true>>;
+
+/// RAII guard for a re-entrant worker task slot opened during a nested Rust
+/// async call (such as `JsLoaderContext::import_module`).
+pub(crate) struct ReentrantSlotGuard {
+  allowed_slots: Arc<AtomicUsize>,
+}
+
+impl Drop for ReentrantSlotGuard {
+  fn drop(&mut self) {
+    self.allowed_slots.fetch_sub(1, Ordering::AcqRel);
+  }
+}
 
 struct WorkerSubscription {
   dispatcher: Arc<JsTaskDispatcher>,
   arm_notify: Arc<Notify>,
   armed: Arc<AtomicBool>,
+  allowed_slots: Arc<AtomicUsize>,
+  wake_fn: WakeDoorbell,
   // Transitions from `false` to `true` at most once during env teardown.
   cancel_tx: Arc<watch::Sender<bool>>,
   // In-flight task replies owned exclusively by this worker JS thread.
@@ -86,6 +100,7 @@ fn spawn_cold_waiter(
   dispatcher: Arc<JsTaskDispatcher>,
   arm_notify: Arc<Notify>,
   armed: Arc<AtomicBool>,
+  allowed_slots: Arc<AtomicUsize>,
   mut cancel_rx: watch::Receiver<bool>,
   wake_fn: WakeDoorbell,
 ) {
@@ -165,7 +180,8 @@ fn spawn_cold_waiter(
 
       // Phase 3: ring the worker's weak JS doorbell once so it re-enters its sync drain loop.
       if armed.swap(false, Ordering::AcqRel) {
-        let status = wake_fn.call((), ThreadsafeFunctionCallMode::NonBlocking);
+        let allowed = allowed_slots.load(Ordering::Acquire) as u32;
+        let status = wake_fn.call(allowed, ThreadsafeFunctionCallMode::NonBlocking);
         if status != Status::Ok {
           dispatcher.notify_one_worker();
           return;
@@ -183,6 +199,23 @@ thread_local! {
 
 pub(crate) fn is_worker_subscribed() -> bool {
   WORKER_SUBSCRIPTION.with(|slot| slot.borrow().is_some())
+}
+
+/// Opens an additional re-entrant task slot on the current worker while a
+/// nested Rust async call (such as `importModule`) awaits work that may enqueue
+/// more JS tasks, and schedules an asynchronous wakeup on the worker loop.
+pub(crate) fn acquire_reentrant_slot() -> napi::Result<ReentrantSlotGuard> {
+  let (allowed_slots, wake_fn) = WORKER_SUBSCRIPTION.with(|slot| {
+    let borrow = slot.borrow();
+    let sub = borrow
+      .as_ref()
+      .ok_or_else(|| napi::Error::from_reason("Worker JS task subscription has closed"))?;
+    Ok::<_, napi::Error>((Arc::clone(&sub.allowed_slots), Arc::clone(&sub.wake_fn)))
+  })?;
+  let allowed = allowed_slots.fetch_add(1, Ordering::AcqRel) + 1;
+  let guard = ReentrantSlotGuard { allowed_slots };
+  let _ = wake_fn.call(allowed as u32, ThreadsafeFunctionCallMode::NonBlocking);
+  Ok(guard)
 }
 
 fn js_error_to_rspack_error(env: &Env, error: Unknown<'_>) -> rspack_error::Error {
@@ -205,13 +238,14 @@ pub struct JsPendingTask<'env> {
   pub id: u32,
   #[napi(ts_type = "JsTask")]
   pub task: Unknown<'env>,
+  pub allowed_slots: u32,
 }
 
 #[napi]
 pub fn subscribe_js_tasks(
   env: Env,
   owner_thread_id: u32,
-  #[napi(ts_arg_type = "() => void")] on_wake: Function<'_, (), ()>,
+  #[napi(ts_arg_type = "(allowedSlots: number) => void")] on_wake: Function<'_, u32, ()>,
   helpers: JsHelpers<'_>,
 ) -> napi::Result<()> {
   // Separate WASI instances do not share the native task queue.
@@ -228,23 +262,28 @@ pub fn subscribe_js_tasks(
     }
     let dispatcher = dispatcher_for_owner(owner_thread_id)
       .ok_or_else(|| napi::Error::from_reason("JS task worker owner is unavailable"))?;
-    let wake_fn: WakeDoorbell = on_wake
-      .build_threadsafe_function::<()>()
-      .callee_handled::<false>()
-      .max_queue_size::<0>()
-      .weak::<true>()
-      .build()?;
+    let wake_fn: WakeDoorbell = Arc::new(
+      on_wake
+        .build_threadsafe_function::<u32>()
+        .callee_handled::<false>()
+        .max_queue_size::<0>()
+        .weak::<true>()
+        .build()?,
+    );
     if !dispatcher.register_worker() {
       return Err(napi::Error::from_reason("JS task queue is closed"));
     }
     let arm_notify = Arc::new(Notify::new());
     let armed = Arc::new(AtomicBool::new(false));
+    let allowed_slots = Arc::new(AtomicUsize::new(1));
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx = Arc::new(cancel_tx);
     let sub = WorkerSubscription {
       dispatcher: Arc::clone(&dispatcher),
       arm_notify: Arc::clone(&arm_notify),
       armed: Arc::clone(&armed),
+      allowed_slots: Arc::clone(&allowed_slots),
+      wake_fn: Arc::clone(&wake_fn),
       cancel_tx: Arc::clone(&cancel_tx),
       in_flight: Vec::with_capacity(4),
       next_task_id: 1,
@@ -259,7 +298,14 @@ pub fn subscribe_js_tasks(
       dispatcher.unregister_worker();
       return Err(error);
     }
-    spawn_cold_waiter(dispatcher, arm_notify, armed, cancel_rx, wake_fn);
+    spawn_cold_waiter(
+      dispatcher,
+      arm_notify,
+      armed,
+      allowed_slots,
+      cancel_rx,
+      wake_fn,
+    );
     *slot.borrow_mut() = Some(sub);
     Ok(())
   })
@@ -267,14 +313,16 @@ pub fn subscribe_js_tasks(
 
 /// Hot-path single N-API crossing for worker drain loops:
 /// 1) Completes `prev_id` (if provided) directly on its oneshot reply channel.
-/// 2) When `pop_next` is not `false`, pops the next task synchronously from the
-///    lock-free MPMC queue, or arms the cold-path Tokio waiter when empty.
+/// 2) When `pop_next` is not `false` and `active_slots <= allowed_slots`, pops
+///    the next task synchronously from the lock-free MPMC queue, or arms the
+///    cold-path Tokio waiter when empty.
 #[napi]
 pub fn complete_and_try_pop_js_task<'env>(
   env: &'env Env,
   prev_id: Option<u32>,
   #[napi(ts_arg_type = "unknown")] prev_result: Option<Unknown<'env>>,
   #[napi(ts_arg_type = "unknown")] prev_error: Option<Unknown<'env>>,
+  active_slots: Option<u32>,
   pop_next: Option<bool>,
 ) -> napi::Result<Option<JsPendingTask<'env>>> {
   // Complete previous task without holding any WORKER_SUBSCRIPTION borrow across FromNapiValue.
@@ -305,25 +353,31 @@ pub fn complete_and_try_pop_js_task<'env>(
     return Ok(None);
   }
 
+  let active = active_slots.unwrap_or(1) as usize;
   loop {
     let next_task = WORKER_SUBSCRIPTION.with(|slot| {
       let borrow = slot.borrow();
       let sub = borrow.as_ref()?;
+      let allowed = sub.allowed_slots.load(Ordering::Acquire);
+      if active > allowed {
+        sub.dispatcher.notify_one_worker();
+        return None;
+      }
       if let Some(task) = sub.dispatcher.try_pop() {
-        return Some(task);
+        return Some((task, allowed as u32));
       }
       if !sub.dispatcher.is_closed() {
         if !sub.armed.swap(true, Ordering::AcqRel) {
           sub.arm_notify.notify_one();
         }
         if let Some(task) = sub.dispatcher.try_pop() {
-          return Some(task);
+          return Some((task, sub.allowed_slots.load(Ordering::Acquire) as u32));
         }
       }
       None
     });
 
-    let Some(task) = next_task else {
+    let Some((task, allowed_slots)) = next_task else {
       return Ok(None);
     };
 
@@ -358,6 +412,7 @@ pub fn complete_and_try_pop_js_task<'env>(
     return Ok(Some(JsPendingTask {
       id,
       task: unsafe { Unknown::from_raw_unchecked(env.raw(), raw_task) },
+      allowed_slots,
     }));
   }
 }

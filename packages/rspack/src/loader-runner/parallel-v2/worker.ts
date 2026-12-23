@@ -21,7 +21,6 @@ import {
   MODULE_BUILD_INFO_SYMBOL,
 } from '../../util/symbols';
 import { WorkerRpcClient } from '../../util/worker/client';
-import { acquireWorkerReentrantSlot } from '../../worker/subscribe';
 import { readAdditionalData, writeAdditionalData } from '../parallel';
 import {
   executeLoaderChain,
@@ -261,34 +260,7 @@ export async function executeWorkerLoaders(
             options,
           );
         },
-        importModuleNative: (
-          importRequest,
-          layer,
-          publicPath,
-          baseUri,
-          originalModule,
-          originalModuleContext,
-          callback,
-        ) => {
-          const releaseSlot = acquireWorkerReentrantSlot();
-          try {
-            context.importModule(
-              importRequest,
-              layer,
-              publicPath,
-              baseUri,
-              originalModule,
-              originalModuleContext,
-              (err, res) => {
-                releaseSlot();
-                callback(err, res);
-              },
-            );
-          } catch (error) {
-            releaseSlot();
-            throw error;
-          }
-        },
+        importModuleNative: (...args) => context.importModule(...args),
         takeModuleExecutionResult(id, callback) {
           channel
             .send(RequestType.TakeModuleExecutionResult, compilerId, id)

@@ -10,11 +10,10 @@ import type { WorkerTaskHandlers, WorkerThreadData } from './types';
 const MAX_DRAIN_STREAK = 64;
 const MAX_DRAIN_STREAK_DURING_REENTRY = 8;
 
-let allowedSlots = 1;
 let activeSlots = 0;
 let activeHandlers: WorkerTaskHandlers | undefined;
 
-function kickDrain(): void {
+function kickDrain(allowedSlots: number): void {
   if (!activeHandlers) {
     return;
   }
@@ -22,7 +21,7 @@ function kickDrain(): void {
     relayJsTaskWake();
     return;
   }
-  void drainLoop(activeHandlers);
+  void drainLoop(activeHandlers, allowedSlots);
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -49,34 +48,20 @@ function dispatchTask(
   }
 }
 
-async function drainLoop(handlers: WorkerTaskHandlers): Promise<void> {
+async function drainLoop(
+  handlers: WorkerTaskHandlers,
+  initialAllowedSlots: number,
+): Promise<void> {
   let prevId: number | undefined;
   let prevResult: unknown;
   let prevError: unknown;
   let hasPrevError = false;
   let streak = 0;
+  let allowedSlots = initialAllowedSlots;
 
   activeSlots += 1;
   try {
     while (true) {
-      if (activeSlots > allowedSlots) {
-        if (prevId !== undefined) {
-          completeAndTryPopJsTask(
-            prevId,
-            hasPrevError ? undefined : prevResult,
-            hasPrevError ? prevError : undefined,
-            false,
-          );
-          prevId = undefined;
-          prevResult = undefined;
-          prevError = undefined;
-          hasPrevError = false;
-        } else {
-          relayJsTaskWake();
-        }
-        break;
-      }
-
       const maxStreak =
         allowedSlots > 1 ? MAX_DRAIN_STREAK_DURING_REENTRY : MAX_DRAIN_STREAK;
       if (streak >= maxStreak) {
@@ -85,6 +70,7 @@ async function drainLoop(handlers: WorkerTaskHandlers): Promise<void> {
             prevId,
             hasPrevError ? undefined : prevResult,
             hasPrevError ? prevError : undefined,
+            activeSlots,
             false,
           );
           prevId = undefined;
@@ -101,6 +87,7 @@ async function drainLoop(handlers: WorkerTaskHandlers): Promise<void> {
         prevId,
         hasPrevError ? undefined : prevResult,
         hasPrevError ? prevError : undefined,
+        activeSlots,
       );
       prevId = undefined;
       prevResult = undefined;
@@ -111,8 +98,9 @@ async function drainLoop(handlers: WorkerTaskHandlers): Promise<void> {
         break;
       }
 
+      allowedSlots = next.allowedSlots;
       if (activeSlots < allowedSlots) {
-        queueMicrotask(kickDrain);
+        queueMicrotask(() => kickDrain(allowedSlots));
       }
 
       streak += 1;
@@ -135,6 +123,7 @@ async function drainLoop(handlers: WorkerTaskHandlers): Promise<void> {
           prevId,
           hasPrevError ? undefined : prevResult,
           hasPrevError ? prevError : undefined,
+          activeSlots,
           false,
         );
       } catch {
@@ -145,25 +134,13 @@ async function drainLoop(handlers: WorkerTaskHandlers): Promise<void> {
   }
 }
 
-export function acquireWorkerReentrantSlot(): () => void {
-  allowedSlots += 1;
-  let released = false;
-  queueMicrotask(kickDrain);
-  return () => {
-    if (!released) {
-      released = true;
-      allowedSlots -= 1;
-    }
-  };
-}
-
 export function subscribeWorkerTasks(
   ownerThreadId: number,
   handlers: WorkerTaskHandlers,
 ): void {
   activeHandlers = handlers;
   subscribeJsTasks(ownerThreadId, kickDrain, bindingHelpers);
-  kickDrain();
+  kickDrain(1);
 }
 
 export function getWorkerThreadData(): Partial<WorkerThreadData> | undefined {
